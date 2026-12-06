@@ -100,6 +100,9 @@ export function openForwarder(file) {
     'consignment_id TEXT NOT NULL DEFAULT \'\'',
     'public_tracking_token TEXT NOT NULL DEFAULT \'\'',
     'skus_json TEXT NOT NULL DEFAULT \'[]\'',
+    // Courier rider (delivery man) as Ecom Drive shows it: listCouriers.<courier>.riderName / riderPhone.
+    'rider_name TEXT NOT NULL DEFAULT \'\'',
+    'rider_phone TEXT NOT NULL DEFAULT \'\'',
     // Per-status sending: ",PENDING,RTS," = already sent for those Ecom Drive statuses.
     'sent_stages TEXT NOT NULL DEFAULT \'\'',
     'stage TEXT NOT NULL DEFAULT \'\'',   // the status the current queue entry / last outcome is for
@@ -282,12 +285,14 @@ export function courierIdsOf(o = {}) {
   const provider = String(list[0]?.provider || o.deliveryMethod?.type || '').toUpperCase();
   const entry = list.find(x => String(x.provider || '').toUpperCase() === provider) || list[0] || {};
   const s = v => String(v ?? '').trim();
+  const rider = riderOf(lc, provider);
   if (provider === 'STEADFAST') {
     return {
       courier_code: 'steadfast',
       tracking_id: s(entry.trackingId || lc.steadfast?.steadfastTrackingId),
       consignment_id: s(entry.consignmentId || lc.steadfast?.consignmentId),
-      public_tracking_token: s(lc.steadfast?.publicTrackingToken)
+      public_tracking_token: s(lc.steadfast?.publicTrackingToken),
+      ...rider
     };
   }
   if (provider === 'PATHAO') {
@@ -295,10 +300,25 @@ export function courierIdsOf(o = {}) {
       courier_code: 'pathao',
       tracking_id: '',
       consignment_id: s(entry.consignmentId || entry.trackingId || lc.pathao?.pathaoTrackingId),
-      public_tracking_token: ''
+      public_tracking_token: '',
+      ...rider
     };
   }
-  return { courier_code: provider.toLowerCase(), tracking_id: s(entry.trackingId), consignment_id: s(entry.consignmentId), public_tracking_token: '' };
+  return { courier_code: provider.toLowerCase(), tracking_id: s(entry.trackingId), consignment_id: s(entry.consignmentId), public_tracking_token: '', ...rider };
+}
+
+/**
+ * Rider (delivery man) name + phone from Ecom Drive's listCouriers.<courier>.riderName / riderPhone.
+ * The order's own courier entry; only when Ecom Drive has no entry for that courier, the first entry
+ * that has a rider (so a Pathao parcel never gets a stale Steadfast rider). '' when not assigned yet.
+ */
+export function riderOf(lc = {}, provider = '') {
+  const s = v => String(v ?? '').trim();
+  const own = lc[String(provider).toLowerCase()];
+  const pick = own ? own
+    : Object.values(lc).find(c => c && (s(c.riderName) || s(c.riderPhone))) || {};
+  const raw = s(pick.riderPhone);
+  return { rider_name: s(pick.riderName), rider_phone: normalizePhone(raw) || raw };
 }
 
 /**
@@ -322,7 +342,8 @@ export function trackingLinkOf(row) {
 /**
  * Destination body.
  *   PENDING      → the original five fields + order_status + skus.
- *   SHIPPED/RTS  → the same five + order_status, courier and the courier's IDs + tracking_link.
+ *   SHIPPED/RTS  → the same five + order_status, courier and the courier's IDs + tracking_link
+ *                  + rider_name / rider_phone (null until the courier assigns a rider).
  *                  Steadfast: tracking_id + consignment_id.  Pathao: consignment_id only.
  */
 export function payloadOf(row) {
@@ -341,6 +362,9 @@ export function payloadOf(row) {
     if (row.consignment_id) out.consignment_id = row.consignment_id;
   }
   out.tracking_link = trackingLinkOf(row);
+  // Courier rider, when Ecom Drive has one for this parcel (null until the courier assigns a rider).
+  out.rider_name = row.rider_name || null;
+  out.rider_phone = row.rider_phone || null;
   out.skus = skus;
   return out;
 }
@@ -411,19 +435,23 @@ function upsertSeen(order, at) {
           : order.cod_amount == null ? 'Missing COD amount' : '';
   const existing = d().prepare('SELECT status, stage, sent_stages FROM invoices WHERE invoice_id = ?').get(order.invoice_id);
   const skusJson = Array.isArray(order.skus) && order.skus.length ? JSON.stringify(order.skus) : '';
-  const ids = [order.courier_code || '', order.tracking_id || '', order.consignment_id || '', order.public_tracking_token || '', skusJson];
-  // Courier IDs / SKUs only ever fill in / change, never get wiped by a scan that lacks them.
+  const ids = [order.courier_code || '', order.tracking_id || '', order.consignment_id || '', order.public_tracking_token || '', skusJson,
+    order.rider_name || '', order.rider_phone || ''];
+  // Courier IDs / SKUs / rider only ever fill in / change, never get wiped by a scan that lacks them.
   const saveIds = () => d().prepare(`UPDATE invoices SET
       courier_code = CASE WHEN ? != '' THEN ? ELSE courier_code END,
       tracking_id = CASE WHEN ? != '' THEN ? ELSE tracking_id END,
       consignment_id = CASE WHEN ? != '' THEN ? ELSE consignment_id END,
       public_tracking_token = CASE WHEN ? != '' THEN ? ELSE public_tracking_token END,
-      skus_json = CASE WHEN ? != '' THEN ? ELSE skus_json END
-    WHERE invoice_id = ? AND status != 'sending'`).run(ids[0], ids[0], ids[1], ids[1], ids[2], ids[2], ids[3], ids[3], ids[4], ids[4], order.invoice_id);
+      skus_json = CASE WHEN ? != '' THEN ? ELSE skus_json END,
+      rider_name = CASE WHEN ? != '' THEN ? ELSE rider_name END,
+      rider_phone = CASE WHEN ? != '' THEN ? ELSE rider_phone END
+    WHERE invoice_id = ? AND status != 'sending'`).run(ids[0], ids[0], ids[1], ids[1], ids[2], ids[2], ids[3], ids[3], ids[4], ids[4],
+    ids[5], ids[5], ids[6], ids[6], order.invoice_id);
   if (!existing) {
-    d().prepare(`INSERT INTO invoices (invoice_id, phone, name, address, cod_amount, courier, status, first_seen_at, last_seen_at, last_message, ecom_status, courier_code, tracking_id, consignment_id, public_tracking_token, skus_json, stage, queued_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(invoice_id) DO NOTHING`)
-      .run(order.invoice_id, phone, order.name, order.address, order.cod_amount ?? 0, order.courier, invalid ? 'invalid' : 'new', at, at, invalid, ecomStatus, ...ids.slice(0, 4), skusJson || '[]', stage, at);
+    d().prepare(`INSERT INTO invoices (invoice_id, phone, name, address, cod_amount, courier, status, first_seen_at, last_seen_at, last_message, ecom_status, courier_code, tracking_id, consignment_id, public_tracking_token, skus_json, stage, queued_at, rider_name, rider_phone)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(invoice_id) DO NOTHING`)
+      .run(order.invoice_id, phone, order.name, order.address, order.cod_amount ?? 0, order.courier, invalid ? 'invalid' : 'new', at, at, invalid, ecomStatus, ...ids.slice(0, 4), skusJson || '[]', stage, at, ids[5], ids[6]);
     return { isNew: true, done: false };
   }
   saveIds();
