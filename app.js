@@ -3584,7 +3584,12 @@ async function fwdLoad() {
     const res = await api('/api/forwarder/status?' + q, { timeoutMs: 15000 });
     const body = await res.json().catch(() => ({}));
     if (seq !== window.__fwdSeq) return; // stale response — a newer load or save already won
-    if (res.status === 401) { demandHisabLogin(!!body.setup, 'Invoice Forwarder-এর জন্য সাইন-ইন লাগবে।'); return; }
+    if (res.status === 401) {
+      // Stop the 5 s poll: otherwise every tick re-opens the login form and wipes what the user is typing.
+      if (window.__fwdTimer) { clearInterval(window.__fwdTimer); window.__fwdTimer = null; }
+      demandHisabLogin(!!body.setup, 'Invoice Forwarder-এর জন্য সাইন-ইন লাগবে।');
+      return;
+    }
     if (!res.ok) throw new Error(body.error || 'Could not load forwarder');
     // Keep optimistic settings if a save just patched them and poll is still catching up.
     if (window.__fwdOptimistic && body.settings) {
@@ -4620,12 +4625,14 @@ async function apiGate() {
   }
 }
 function showLogin(setup, offline) {
+  // Already on screen (a second 401 from a poll or timer): keep what the user has typed.
+  const alreadyOpen = !$('#login').classList.contains('hidden');
   window.__loginSetup = !!setup;
   $('#login').classList.remove('hidden');
   $('#app').classList.add('hidden');
   $('#email').classList.remove('hidden');
   $('#email').required = true;
-  $('#email').value = '';
+  if (!alreadyOpen) $('#email').value = '';
   $('#password2').classList.toggle('hidden', !setup);
   $('#password2').required = !!setup;
   $('#password').autocomplete = setup ? 'new-password' : 'current-password';
@@ -4739,7 +4746,8 @@ function start() {
   const out = $('#logoutBtn'); if (out) out.classList.remove('hidden');
   window.__signedOut = false;
   calcBusyElsewhere(); // drops stale lock from a hung prior tab
-  if (started) return;
+  // Signed in again mid-session: redraw the current page so its polling (e.g. Invoice Forwarder) restarts.
+  if (started) { render(true); return; }
   started = true;
   forceReleaseCalc();
   for (const col of Object.keys(S)) {
