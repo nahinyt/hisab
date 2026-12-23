@@ -91,4 +91,10 @@
 | `rider_phone` | string \| null | Shipped / RTS only | Rider phone, `01XXXXXXXXX` when it parses, else as Ecom Drive gives it. `null` until assigned |
 | `skus` | string[] | always (Pending, Shipped, RTS) | Every product SKU in the parcel (`order.lines[].sku`), in order, each listed once. `[]` if none |
 
+## How often an invoice is sent
+
+- Once per `order_status`: PENDING, SHIPPED and RTS each go out once.
+- SHIPPED goes out again when `rider_phone` arrives after the first SHIPPED send, and again if the number changes. The same number is never re-sent. The body is the full SHIPPED payload, with `rider_name` / `rider_phone` filled in.
+- So the receiver must accept a repeated `invoice_id` + `"SHIPPED"` and update the rider fields, not discard it as a duplicate.
+
 The receiver should treat `null` as "not available yet". The response contract (200 + `matched_orders`, 409, 404, …) is unchanged.

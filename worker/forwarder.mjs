@@ -9,6 +9,8 @@
 // sent_stages records the statuses already sent. When a finished invoice shows up under a status it was
 // never sent for (e.g. Pending → RTS), it goes back to the end of the queue for one more send with the
 // richer payload. The claim refuses a status that is already in sent_stages, so a status is never sent twice.
+// One exception: SHIPPED goes out again when the courier's rider phone arrives (or changes) after the
+// SHIPPED send. sent_rider_phone is the number last delivered, so the same number is never re-sent.
 //
 // Destination contract — PackKoro /api/ecomdrive/invoice (Authorization: Bearer <key>):
 //   200 + matched_orders > 0 → forwarded (done)    200 + duplicate/already_assigned_to → exists (done)
@@ -103,12 +105,24 @@ export function openForwarder(file) {
     // Courier rider (delivery man) as Ecom Drive shows it: listCouriers.<courier>.riderName / riderPhone.
     'rider_name TEXT NOT NULL DEFAULT \'\'',
     'rider_phone TEXT NOT NULL DEFAULT \'\'',
+    'sent_rider_phone TEXT NOT NULL DEFAULT \'\'', // rider phone in the last completed SHIPPED send
     // Per-status sending: ",PENDING,RTS," = already sent for those Ecom Drive statuses.
     'sent_stages TEXT NOT NULL DEFAULT \'\'',
     'stage TEXT NOT NULL DEFAULT \'\'',   // the status the current queue entry / last outcome is for
     'queued_at TEXT'                       // serial order of the send queue
   ]) {
     try { db.exec('ALTER TABLE invoices ADD COLUMN ' + col); } catch { /* already there */ }
+  }
+  if (!db.prepare("SELECT v FROM kv WHERE k = 'rider_resend_migrated'").get()) {
+    // Rows whose SHIPPED request already carried a rider phone must not be sent again for that number.
+    db.exec(`
+      UPDATE invoices SET sent_rider_phone = COALESCE((
+        SELECT json_extract(a.request_body, '$.rider_phone') FROM attempts a
+        WHERE a.invoice_id = invoices.invoice_id AND a.stage = 'SHIPPED'
+          AND a.result IN ('forwarded','exists','no_match') AND json_valid(a.request_body)
+        ORDER BY a.id DESC LIMIT 1), '') WHERE sent_rider_phone = '';
+      INSERT INTO kv (k, v) VALUES ('rider_resend_migrated', '1') ON CONFLICT(k) DO NOTHING;
+    `);
   }
   if (!db.prepare("SELECT v FROM kv WHERE k = 'stages_migrated'").get()) {
     // Rows sent before per-status sending existed: we can't tell which status they went out as,
@@ -424,6 +438,11 @@ function stageSent(sentStages, stage) {
   return String(sentStages || '').includes(',' + stage + ',');
 }
 
+/** A SHIPPED invoice whose rider phone has not been delivered to the destination yet. */
+function riderUnsent(row, stage) {
+  return stage === 'SHIPPED' && !!row.rider_phone && row.rider_phone !== row.sent_rider_phone;
+}
+
 function upsertSeen(order, at) {
   const phone = normalizePhone(order.phone_raw);
   const ecomStatus = String(order.status || '').toUpperCase();
@@ -433,7 +452,7 @@ function upsertSeen(order, at) {
       : !order.name ? 'Missing customer name'
         : !order.address ? 'Missing address'
           : order.cod_amount == null ? 'Missing COD amount' : '';
-  const existing = d().prepare('SELECT status, stage, sent_stages FROM invoices WHERE invoice_id = ?').get(order.invoice_id);
+  const existing = d().prepare('SELECT status, stage, sent_stages, rider_phone, sent_rider_phone FROM invoices WHERE invoice_id = ?').get(order.invoice_id);
   const skusJson = Array.isArray(order.skus) && order.skus.length ? JSON.stringify(order.skus) : '';
   const ids = [order.courier_code || '', order.tracking_id || '', order.consignment_id || '', order.public_tracking_token || '', skusJson,
     order.rider_name || '', order.rider_phone || ''];
@@ -456,15 +475,18 @@ function upsertSeen(order, at) {
   }
   saveIds();
   const finishedForStage = DONE.has(existing.status) || existing.status === 'no_match';
-  if (finishedForStage && existing.stage !== stage && !stageSent(existing.sent_stages, stage)) {
-    // Moved to a status it was never sent for (Pending → Shipped / RTS): one new send, at the back of the queue.
+  const newStage = existing.stage !== stage && !stageSent(existing.sent_stages, stage);
+  const newRider = riderUnsent({ ...existing, rider_phone: order.rider_phone || existing.rider_phone }, stage);
+  if (finishedForStage && (newStage || newRider)) {
+    // Moved to a status it was never sent for (Pending → Shipped / RTS), or its rider phone arrived after
+    // the SHIPPED send: one new send, at the back of the queue.
     d().prepare(`UPDATE invoices SET phone = ?, name = ?, address = ?, cod_amount = ?, courier = ?, ecom_status = ?, stage = ?,
         last_seen_at = ?, seen_count = seen_count + 1, queued_at = ?, attempts = 0, next_retry_at = NULL, last_http = NULL,
         status = CASE WHEN ? != '' THEN 'invalid' ELSE 'new' END,
         last_message = CASE WHEN ? != '' THEN ? ELSE ? END
       WHERE invoice_id = ? AND status IN ('forwarded','exists','no_match')`)
       .run(phone, order.name, order.address, order.cod_amount ?? 0, order.courier, ecomStatus, stage, at, at,
-        invalid, invalid, invalid, 'Status changed to ' + stage + ' — queued to send again', order.invoice_id);
+        invalid, invalid, invalid, newStage ? 'Status changed to ' + stage + ' — queued to send again' : 'Rider phone received — queued to send SHIPPED again', order.invoice_id);
     return { isNew: false, done: false, requeued: true };
   }
   if (DONE.has(existing.status)) {
@@ -475,7 +497,9 @@ function upsertSeen(order, at) {
   }
   // Not finished yet: refresh customer data from the latest scan (an edit in Ecom Drive should be sent).
   // A still-queued row whose status moved to one it was already sent for has nothing left to send.
-  const already = stageSent(existing.sent_stages, stage) ? 1 : 0;
+  // (A SHIPPED re-send that came back "not matched" stays no_match, so it is visible and Retry works.)
+  const unmatchedResend = existing.status === 'no_match' && existing.stage === stage;
+  const already = stageSent(existing.sent_stages, stage) && !newRider && !unmatchedResend ? 1 : 0;
   d().prepare(`UPDATE invoices SET phone = ?, name = ?, address = ?, cod_amount = ?, courier = ?, ecom_status = ?, stage = ?, last_seen_at = ?, seen_count = seen_count + 1,
       status = CASE WHEN ? = 1 THEN 'exists' WHEN ? != '' THEN 'invalid' WHEN status = 'invalid' THEN 'new' ELSE status END,
       last_message = CASE WHEN ? = 1 THEN 'Already sent as ' || ? WHEN ? != '' THEN ? WHEN status = 'invalid' THEN '' ELSE last_message END
@@ -605,10 +629,11 @@ export async function getCourierTracking(invoiceId, { live = true } = {}) {
 // ---------- sending ----------
 function claim(invoiceId, at) {
   // Only one caller can move a row into 'sending'; finished rows can never be claimed.
-  // A row is also never claimed for a status (stage) it was already sent for.
+  // A row is also never claimed for a status (stage) it was already sent for, except SHIPPED with an undelivered rider phone.
   const r = d().prepare(`UPDATE invoices SET status = 'sending', claimed_at = ?
     WHERE invoice_id = ? AND status IN ('new','failed','no_match')
-      AND instr(sent_stages, ',' || COALESCE(NULLIF(ecom_status, ''), 'PENDING') || ',') = 0`).run(at, invoiceId);
+      AND (instr(sent_stages, ',' || COALESCE(NULLIF(ecom_status, ''), 'PENDING') || ',') = 0
+        OR (ecom_status = 'SHIPPED' AND rider_phone != '' AND rider_phone != sent_rider_phone))`).run(at, invoiceId);
   return r.changes === 1;
 }
 
@@ -696,11 +721,15 @@ async function sendOne(row, settings) {
   if (cls.state === 'no_match') next = null;
   else if (cls.state === 'failed' && !cls.rejected) next = new Date(Date.now() + backoffMin(attempts) * 60000).toISOString();
   const doneNow = DONE.has(cls.state) ? 1 : 0;
+  // no_match counts too: that number was answered, so it must not requeue on every scan.
+  const riderDelivered = stage === 'SHIPPED' && (doneNow || cls.state === 'no_match') ? 1 : 0;
   d().prepare(`UPDATE invoices SET status = ?, attempts = ?, last_attempt_at = ?, last_http = ?, last_message = ?, next_retry_at = ?,
       forwarded_at = CASE WHEN ? = 1 THEN ? ELSE forwarded_at END, claimed_at = NULL, stage = ?,
-      sent_stages = CASE WHEN ? = 1 THEN (CASE WHEN sent_stages = '' THEN ',' ELSE sent_stages END) || ? || ',' ELSE sent_stages END
+      sent_rider_phone = CASE WHEN ? = 1 THEN ? ELSE sent_rider_phone END,
+      sent_stages = CASE WHEN ? = 1 AND instr(sent_stages, ',' || ? || ',') = 0 THEN (CASE WHEN sent_stages = '' THEN ',' ELSE sent_stages END) || ? || ',' ELSE sent_stages END
     WHERE invoice_id = ? AND status = 'sending'`)
-    .run(cls.state, attempts, fin, got.status, '[' + stage + '] ' + msg, next, doneNow, fin, stage, doneNow, stage, row.invoice_id);
+    .run(cls.state, attempts, fin, got.status, '[' + stage + '] ' + msg, next, doneNow, fin, stage,
+      riderDelivered, row.rider_phone || '', doneNow, stage, stage, row.invoice_id);
   if (DONE.has(cls.state)) kvSet('last_success_at', fin);
   return cls.state;
 }
@@ -783,7 +812,8 @@ export async function runSync({ trigger = 'auto' } = {}) {
 export function retry({ invoiceId, which = 'failed' } = {}) {
   const at = now();
   // Not matched / invalid go back to the queue ('new'); errors just become due now.
-  const requeue = `next_retry_at = ?, status = CASE WHEN status IN ('no_match','invalid') THEN 'new' ELSE status END`;
+  // Forgetting the rider phone of a not-matched row lets a rider re-send be claimed again.
+  const requeue = `next_retry_at = ?, sent_rider_phone = CASE WHEN status = 'no_match' THEN '' ELSE sent_rider_phone END, status = CASE WHEN status IN ('no_match','invalid') THEN 'new' ELSE status END`;
   if (invoiceId) {
     return d().prepare(`UPDATE invoices SET ${requeue} WHERE invoice_id = ? AND status IN ('failed','no_match','invalid','new')`).run(at, invoiceId).changes;
   }
